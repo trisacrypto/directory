@@ -278,6 +278,11 @@ func (s *bffTestSuite) TestUpdateCollaboratorRoles() {
 	_, err = s.client.UpdateCollaboratorRoles(context.TODO(), collab.Id, params)
 	s.requireError(err, http.StatusBadRequest, bff.ErrInvalidUserRole.Error(), "expected error when role is invalid")
 
+	// Should not be able to assign privileged roles such as TRISA Administrator
+	params.Roles = []string{"TRISA Administrator"}
+	_, err = s.client.UpdateCollaboratorRoles(context.TODO(), collab.Id, params)
+	s.requireError(err, http.StatusBadRequest, bff.ErrInvalidUserRole.Error(), "expected error when assigning a privileged role")
+
 	// Successfully updating the roles of a collaborator
 	params.Roles = []string{"Organization Collaborator", "Organization Leader"}
 	modified, err := s.client.UpdateCollaboratorRoles(context.TODO(), collab.Id, params)

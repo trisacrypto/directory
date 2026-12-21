@@ -390,14 +390,36 @@ func (s *Server) UserOrganization(c *gin.Context) {
 	c.JSON(http.StatusOK, reply)
 }
 
+// assignableRoles are the only roles that the BFF will assign to users. Privileged
+// roles in Auth0 (e.g. TRISA Administrator) are managed outside of the BFF and must
+// never be assignable by organization users, otherwise a leader or collaborator could
+// promote themselves to an administrator.
+var assignableRoles = []string{auth.CollaboratorRole, auth.LeaderRole}
+
+// isAssignableRole returns true if the role name can be assigned to a user by the BFF.
+func isAssignableRole(name string) bool {
+	for _, role := range assignableRoles {
+		if name == role {
+			return true
+		}
+	}
+	return false
+}
+
 // AssignRoles assigns a set of roles to a user by ID, removing the existing roles and
-// replacing them with the new set.
+// replacing them with the new set. Only assignable roles may be specified; any other
+// role returns ErrInvalidUserRole.
 func (s *Server) AssignRoles(ctx context.Context, userID string, roles []string) (err error) {
 	// TODO: There might be a more atomic way to do this.
 
 	// Validate the specified roles in Auth0
 	var newRoles []*management.Role
 	for _, name := range roles {
+		if !isAssignableRole(name) {
+			sentry.Warn(nil).Str("role", name).Str("user_id", userID).Msg("attempted to assign a role that is not assignable")
+			return ErrInvalidUserRole
+		}
+
 		var role *management.Role
 		if role, err = s.FindRoleByName(ctx, name); err != nil {
 			sentry.Error(nil).Err(err).Str("role", name).Msg("could not find role in Auth0")
@@ -448,7 +470,7 @@ func (s *Server) AssignRoles(ctx context.Context, userID string, roles []string)
 func (s *Server) ListUserRoles(c *gin.Context) {
 	// TODO: This is currently a static list which must be maintained to be in sync
 	// with the roles defined in Auth0.
-	c.JSON(http.StatusOK, []string{auth.CollaboratorRole, auth.LeaderRole})
+	c.JSON(http.StatusOK, assignableRoles)
 }
 
 // FindUserByEmail returns the Auth0 user record by email address. This method returns
