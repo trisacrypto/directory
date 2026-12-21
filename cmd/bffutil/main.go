@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/trisacrypto/directory/pkg/bff/config"
 	"github.com/trisacrypto/directory/pkg/bff/models/v1"
 	"github.com/trisacrypto/directory/pkg/store"
+	storeerrors "github.com/trisacrypto/directory/pkg/store/errors"
 	"github.com/trisacrypto/directory/pkg/utils"
 	"github.com/trisacrypto/directory/pkg/utils/logger"
 	pb "github.com/trisacrypto/trisa/pkg/trisa/gds/models/v1beta1"
@@ -48,6 +50,42 @@ func main() {
 	app.Usage = "backend utilities for managing the BFF service and databases"
 	app.Flags = []cli.Flag{}
 	app.Commands = []*cli.Command{
+		{
+			Name:   "announcements:list",
+			Usage:  "list announcements with their IDs from the bff database",
+			Action: listAnnouncements,
+			Before: connectDB,
+			After:  closeDB,
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    "since",
+					Aliases: []string{"s"},
+					Usage:   "list announcements in announcement months from this YYYY-MM through the current month",
+					Value:   defaultAnnouncementSince(),
+				},
+			},
+		},
+		{
+			Name:      "announcements:delete",
+			Usage:     "delete announcements by ID from the bff database",
+			ArgsUsage: "announcementID [announcementID ...]",
+			Action:    deleteAnnouncements,
+			Before:    connectDB,
+			After:     closeDB,
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    "since",
+					Aliases: []string{"s"},
+					Usage:   "search announcement months from this YYYY-MM through the current month",
+					Value:   defaultAnnouncementSince(),
+				},
+				&cli.BoolFlag{
+					Name:    "force",
+					Aliases: []string{"f"},
+					Usage:   "delete without asking for confirmation",
+				},
+			},
+		},
 		{
 			Name:   "orgs:list",
 			Usage:  "list a summary of all organizations in the bff database",
@@ -1365,6 +1403,127 @@ func dedupeAppdataOrgs(c *cli.Context) (err error) {
 		}
 	}
 
+	return nil
+}
+
+//===========================================================================
+// Announcement Commands
+//===========================================================================
+
+// defaultAnnouncementSince returns the announcement month twelve months ago.
+func defaultAnnouncementSince() string {
+	return time.Now().UTC().AddDate(-1, 0, 0).Format(models.MonthLayout)
+}
+
+// retrieveAnnouncementMonths returns the announcement months from the since month
+// (YYYY-MM) through the current month, newest first, skipping months with no records.
+func retrieveAnnouncementMonths(since string) (crates []*models.AnnouncementMonth, err error) {
+	var start time.Time
+	if start, err = time.Parse(models.MonthLayout, since); err != nil {
+		return nil, fmt.Errorf("invalid --since month %q, expected YYYY-MM: %w", since, err)
+	}
+
+	now := time.Now().UTC()
+	for month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC); !month.Before(start); month = month.AddDate(0, -1, 0) {
+		ctx, cancel := utils.WithDeadline(context.Background())
+		var crate *models.AnnouncementMonth
+		crate, err = db.RetrieveAnnouncementMonth(ctx, month.Format(models.MonthLayout))
+		cancel()
+
+		switch {
+		case errors.Is(err, storeerrors.ErrEntityNotFound):
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("could not retrieve announcement month %s: %w", month.Format(models.MonthLayout), err)
+		}
+		crates = append(crates, crate)
+	}
+	return crates, nil
+}
+
+func listAnnouncements(c *cli.Context) (err error) {
+	var crates []*models.AnnouncementMonth
+	if crates, err = retrieveAnnouncementMonths(c.String("since")); err != nil {
+		return cli.Exit(err, 1)
+	}
+
+	fmt.Printf("%-27s  %-10s  %-20s  %s\n", "ID", "POST DATE", "AUTHOR", "TITLE")
+	var count int
+	for _, crate := range crates {
+		for _, post := range crate.Announcements {
+			fmt.Printf("%-27s  %-10s  %-20s  %s\n", post.Id, post.PostDate, post.Author, post.Title)
+			count++
+		}
+	}
+	fmt.Printf("\n%d announcement(s) since %s\n", count, c.String("since"))
+	return nil
+}
+
+func deleteAnnouncements(c *cli.Context) (err error) {
+	if c.NArg() == 0 {
+		return cli.Exit("specify one or more announcement IDs to delete", 1)
+	}
+
+	// Collect the requested IDs, keeping track of which ones are found
+	ids := make(map[string]struct{}, c.NArg())
+	for _, id := range c.Args().Slice() {
+		ids[id] = struct{}{}
+	}
+	found := make(map[string]struct{}, len(ids))
+
+	var crates []*models.AnnouncementMonth
+	if crates, err = retrieveAnnouncementMonths(c.String("since")); err != nil {
+		return cli.Exit(err, 1)
+	}
+
+	var deleted int
+	for _, crate := range crates {
+		var kept []*models.Announcement
+		changed := false
+
+		for _, post := range crate.Announcements {
+			if _, ok := ids[post.Id]; !ok {
+				kept = append(kept, post)
+				continue
+			}
+			found[post.Id] = struct{}{}
+
+			fmt.Printf("%s  %s  %s  %q\n", post.Id, post.PostDate, post.Author, post.Title)
+			if !c.Bool("force") && !askForConfirmation("delete this announcement?") {
+				kept = append(kept, post)
+				continue
+			}
+
+			changed = true
+			deleted++
+		}
+
+		if !changed {
+			continue
+		}
+
+		ctx, cancel := utils.WithDeadline(context.Background())
+		if len(kept) == 0 {
+			err = db.DeleteAnnouncementMonth(ctx, crate.Date)
+		} else {
+			crate.Announcements = kept
+			crate.Modified = time.Now().UTC().Format(time.RFC3339Nano)
+			err = db.UpdateAnnouncementMonth(ctx, crate)
+		}
+		cancel()
+
+		if err != nil {
+			return cli.Exit(fmt.Errorf("could not save announcement month %s: %w", crate.Date, err), 1)
+		}
+	}
+
+	for id := range ids {
+		if _, ok := found[id]; !ok {
+			fmt.Fprintf(os.Stderr, "warning: announcement %s not found since %s\n", id, c.String("since"))
+		}
+	}
+
+	fmt.Printf("deleted %d announcement(s)\n", deleted)
 	return nil
 }
 
